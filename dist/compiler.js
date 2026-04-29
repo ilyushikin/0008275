@@ -3,7 +3,6 @@ import * as b from "./types.js";
 import { parse } from "@babel/parser";
 import traverseImport from "@babel/traverse";
 import { generate } from "@babel/generator";
-import { stripTypeScriptTypes } from "module";
 import { ok } from "assert";
 import { obfuscateRuntime } from "./build-runtime.js";
 import { DEFAULT_OPTIONS } from "./options.js";
