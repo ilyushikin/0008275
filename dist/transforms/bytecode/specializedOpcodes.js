@@ -1,0 +1,120 @@
+import { SOURCE_NODE_SYM } from "../../compiler.js";
+import { getInstructionSize, nextFreeSlot } from "../../utils/op-utils.js";
+export const nSizedOps = ["MAKE_CLOSURE", "BUILD_ARRAY", "BUILD_OBJECT", "CALL", "CALL_METHOD", "NEW"];
+
+// Creates specialized opcodes for the most frequent (OPCODE + single_integer_operand) pairs.
+// Example: [OP.LOAD_CONST, 1] becomes [SPECIALIZED_LOAD_CONST_1].
+// Only instructions that are fixed-sized are considered.
+// MAKE_CLOSURE and other N-sized instructions cannot be specialized
+// Operands are converted into objects and marked as 'placeholder' - other passes can mutate and the reference stays intact
+// We need a reference throughout the pipeline so that final AST generation can place the actual value
+// The 'placeholder' flag drops the operand from the final bytecode - any size calculation must not count these
+export function specializedOpcodes(bc, compiler) {
+  const disallowedOps = new Set(nSizedOps.map(name => compiler.OP[name]));
+
+  // ── Step 1: count frequency of eligible (op, operand) pairs ───────────────
+  const freqMap = new Map();
+  for (const instr of bc) {
+    const op = instr[0];
+    if (op === null || disallowedOps.has(op)) continue;
+
+    // Only supports between 1-6 operands
+    const operandCount = getInstructionSize(instr) - 1;
+    if (operandCount < 1 || operandCount > 6) continue;
+
+    // Convert numbers into operand objects so they can be modified elsewhere and preserved
+    const oldOperands = instr.slice(1);
+    const operands = oldOperands.map(operand => {
+      if (typeof operand === "number") {
+        return {
+          type: "number",
+          value: operand,
+          resolvedValue: operand
+        };
+      }
+      return operand;
+    });
+    instr.length = 1;
+    instr.push(...operands);
+    const operandsKey = JSON.stringify(operands);
+    const key = `${op},${operandsKey}`;
+    const entry = freqMap.get(key);
+    if (entry) {
+      entry.occurences++;
+    } else {
+      freqMap.set(key, {
+        op,
+        operands,
+        operandsKey,
+        occurences: 1
+      });
+    }
+  }
+
+  // ── Step 2: keep combinations that appear >= 2 times, sort by frequency ───
+  const candidates = Array.from(freqMap.values()).filter(e => e.occurences >= 1).sort((a, b) => b.occurences - a.occurences);
+  if (candidates.length === 0) return {
+    bytecode: bc
+  };
+
+  // ── Step 3: assign free opcode slots to the best candidates ───────────────
+  const sigToSpecial = new Map();
+  const specializedOps = {};
+  for (let i = 0; i < candidates.length; i++) {
+    const specialOp = nextFreeSlot(compiler);
+    if (specialOp === -1) break;
+    const {
+      op: originalOp,
+      operands,
+      operandsKey
+    } = candidates[i];
+    const key = `${originalOp},${operandsKey}`;
+    sigToSpecial.set(key, specialOp);
+    specializedOps[specialOp] = {
+      originalOp,
+      operands
+    };
+
+    // Register a human-readable name for disassembly / debugging
+    const originalName = compiler.OP_NAME[originalOp] ?? `OP_${originalOp}`;
+    compiler.OP_NAME[specialOp] = `${originalName}_${JSON.stringify(operandsKey)}`;
+  }
+
+  // Store mapping so the interpreter knows how to dispatch the specialized op
+  compiler.SPECIALIZED_OPS = specializedOps;
+
+  // ── Step 4: replace matching instructions with the new single-byte opcode ─
+  const result = [];
+  for (const instr of bc) {
+    const op = instr[0];
+    // Only consider instructions with one or more operands
+    if (op === null || instr.length <= 1 || op === compiler.OP.MAKE_CLOSURE) {
+      result.push(instr);
+      continue;
+    }
+    const operands = instr.slice(1);
+    const operandsKey = JSON.stringify(operands);
+    const key = `${op},${operandsKey}`;
+    const specialOpCode = sigToSpecial.get(key);
+    if (!specialOpCode) {
+      result.push(instr);
+      continue;
+    }
+    const newOperands = operands.map(operand => {
+      const operandAsObject = typeof operand === "object" && operand ? operand : {
+        type: "number",
+        resolvedValue: operand
+      };
+      operandAsObject.placeholder = true;
+      return operandAsObject;
+    });
+    const newInstr = [specialOpCode, ...newOperands];
+
+    // Preserve source-node information for error reporting
+    newInstr[SOURCE_NODE_SYM] = instr[SOURCE_NODE_SYM];
+    result.push(newInstr);
+  }
+  return {
+    bytecode: result
+  };
+}
